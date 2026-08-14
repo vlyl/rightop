@@ -5,6 +5,12 @@ final class FinderSync: FIFinderSync {
   private let controller = FIFinderSyncController.default()
   private var securityScopedURLs = [URL]()
 
+  // Set while the menu came from a location where Finder Sync has no context
+  // (File Provider volumes such as ~/Library/CloudStorage, or Recents);
+  // actions then resolve the selection and target by scripting Finder.
+  private var usesScriptedFinderContext = false
+  private var scriptedContextCache: (context: FinderScriptedContext?, resolvedAt: Date)?
+
   override init() {
     super.init()
 
@@ -37,15 +43,27 @@ final class FinderSync: FIFinderSync {
     let preferences = PreferencesSnapshot()
     let selectedURLs = controller.selectedItemURLs() ?? []
     let targetURL = controller.targetedURL()
-    let hasContext = !selectedURLs.isEmpty || targetURL != nil
+    let hasFinderSyncContext = !selectedURLs.isEmpty || targetURL != nil
+
+    // Finder Sync never reports a target or selection inside File Provider
+    // volumes (~/Library/CloudStorage) or virtual locations like Recents,
+    // even though the toolbar button still shows there. Offer the full menu
+    // and let the actions ask Finder for the context via Apple events. Never
+    // script Finder from this method: Finder blocks waiting for this menu
+    // and could not answer the event.
+    usesScriptedFinderContext = menuKind == .toolbarItemMenu && !hasFinderSyncContext
+
+    let hasSelection = !selectedURLs.isEmpty || usesScriptedFinderContext
+    let hasTarget = targetURL != nil || usesScriptedFinderContext
+    let hasContext = hasFinderSyncContext || usesScriptedFinderContext
 
     let menu = NSMenu(title: AppConstants.appName)
 
     addClipboardActions(
       to: menu,
       preferences: preferences,
-      hasSelection: !selectedURLs.isEmpty,
-      hasTarget: targetURL != nil
+      hasSelection: hasSelection,
+      hasTarget: hasTarget
     )
 
     addWorkflowActions(
@@ -63,7 +81,7 @@ final class FinderSync: FIFinderSync {
     addFileTools(
       to: menu,
       preferences: preferences,
-      selectedURLs: selectedURLs
+      hasSelection: hasSelection
     )
 
     if preferences.isEnabled(.uninstallApplication),
@@ -82,7 +100,7 @@ final class FinderSync: FIFinderSync {
       )
     }
 
-    if !selectedURLs.isEmpty, preferences.isEnabled(.permanentDelete) {
+    if hasSelection, preferences.isEnabled(.permanentDelete) {
       menu.addItem(
         menuItem(
           "Permanently Delete…",
@@ -188,9 +206,9 @@ final class FinderSync: FIFinderSync {
   private func addFileTools(
     to menu: NSMenu,
     preferences: PreferencesSnapshot,
-    selectedURLs: [URL]
+    hasSelection: Bool
   ) {
-    guard !selectedURLs.isEmpty else { return }
+    guard hasSelection else { return }
 
     if preferences.isEnabled(.toggleHidden) {
       menu.addItem(
@@ -226,12 +244,19 @@ final class FinderSync: FIFinderSync {
 
   @objc private func copyDirectoryPaths(_ sender: Any?) {
     activateAuthorizedFolderAccess()
-    let directories = PathFormatting.uniqueDirectories(for: selectedOrTargetedURLs())
+    let directories: [URL]
+    if scriptedFallbackIsActive, let context = scriptedContext() {
+      // The sandbox may deny the stat() PathFormatting relies on here; use
+      // Finder's own folder/file classification instead.
+      directories = context.uniqueDirectories
+    } else {
+      directories = PathFormatting.uniqueDirectories(for: selectedOrTargetedURLs())
+    }
     copyToPasteboard(directories.map(\.path).joined(separator: "\n"))
   }
 
   @objc private func copyNames(_ sender: Any?) {
-    copyToPasteboard(selectedURLs().map(\.lastPathComponent).joined(separator: "\n"))
+    copyToPasteboard(actionSelectedURLs().map(\.lastPathComponent).joined(separator: "\n"))
   }
 
   @objc private func copyShellPaths(_ sender: Any?) {
@@ -243,12 +268,7 @@ final class FinderSync: FIFinderSync {
 
   @objc private func openInTerminal(_ sender: Any?) {
     activateAuthorizedFolderAccess()
-    guard
-      let directory = contextDirectory(
-        selection: selectedURLs(),
-        target: controller.targetedURL()
-      )
-    else { return }
+    guard let directory = actionContextDirectory() else { return }
 
     let preference = PreferencesSnapshot().terminalApplication
     let workspace = NSWorkspace.shared
@@ -285,7 +305,8 @@ final class FinderSync: FIFinderSync {
 
   @objc private func toggleHidden(_ sender: Any?) {
     activateAuthorizedFolderAccess()
-    let urls = selectedURLs()
+    let urls = actionSelectedURLs()
+    guard !urls.isEmpty else { return }
     let shouldHide = !urls.allSatisfy(isHidden)
 
     performFileOperation("The hidden flag could not be changed.") {
@@ -308,11 +329,14 @@ final class FinderSync: FIFinderSync {
 
   @objc private func permanentlyDelete(_ sender: Any?) {
     activateAuthorizedFolderAccess()
-    let urls = selectedURLs()
+    let urls = actionSelectedURLs()
     guard !urls.isEmpty else { return }
 
     let preferences = PreferencesSnapshot()
-    if preferences.confirmPermanentDelete, !confirmPermanentDeletion(of: urls) {
+    // Always confirm in scripted-fallback mode: the menu could not verify the
+    // selection when it was built, so never delete on a stale assumption.
+    let mustConfirm = preferences.confirmPermanentDelete || usesScriptedFinderContext
+    if mustConfirm, !confirmPermanentDeletion(of: urls) {
       return
     }
 
@@ -379,12 +403,7 @@ final class FinderSync: FIFinderSync {
 
   private func createFile(named preferredName: String) {
     activateAuthorizedFolderAccess()
-    guard
-      let directory = contextDirectory(
-        selection: selectedURLs(),
-        target: controller.targetedURL()
-      )
-    else { return }
+    guard let directory = actionContextDirectory() else { return }
 
     performFileOperation("The file could not be created.") {
       let destination = FileNaming.uniqueFileURL(
@@ -398,7 +417,14 @@ final class FinderSync: FIFinderSync {
 
   private func copyChecksums(_ algorithm: ChecksumAlgorithm) {
     activateAuthorizedFolderAccess()
-    let files = selectedURLs().filter(isRegularFile)
+    let files: [URL]
+    if scriptedFallbackIsActive {
+      // The sandbox may deny the stat() behind isRegularFile here; use
+      // Finder's own folder/file classification instead.
+      files = requireScriptedSelection()?.filter { !$0.isDirectory }.map(\.url) ?? []
+    } else {
+      files = selectedURLs().filter(isRegularFile)
+    }
     guard !files.isEmpty else { return }
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -428,14 +454,81 @@ final class FinderSync: FIFinderSync {
   }
 
   private func selectedURLs() -> [URL] {
-    controller.selectedItemURLs() ?? []
+    let urls = controller.selectedItemURLs() ?? []
+    if !urls.isEmpty { return urls }
+    guard usesScriptedFinderContext else { return [] }
+    return scriptedContext()?.selectedURLs ?? []
+  }
+
+  private func targetedURL() -> URL? {
+    if let url = controller.targetedURL() { return url }
+    guard usesScriptedFinderContext else { return nil }
+    return scriptedContext()?.targetURL
   }
 
   private func selectedOrTargetedURLs() -> [URL] {
     let selected = selectedURLs()
     if !selected.isEmpty { return selected }
-    if let target = controller.targetedURL() { return [target] }
+    if let target = targetedURL() { return [target] }
     return []
+  }
+
+  /// Selection for actions that only make sense with selected items; in
+  /// scripted-fallback mode an empty Finder selection shows a hint instead
+  /// of silently doing nothing.
+  private func actionSelectedURLs() -> [URL] {
+    let urls = controller.selectedItemURLs() ?? []
+    if !urls.isEmpty { return urls }
+    guard usesScriptedFinderContext else { return [] }
+    return requireScriptedSelection()?.map(\.url) ?? []
+  }
+
+  private var scriptedFallbackIsActive: Bool {
+    usesScriptedFinderContext
+      && (controller.selectedItemURLs() ?? []).isEmpty
+      && controller.targetedURL() == nil
+  }
+
+  /// Cached briefly so a single action does not ask Finder repeatedly.
+  private func scriptedContext() -> FinderScriptedContext? {
+    if let cached = scriptedContextCache,
+      Date().timeIntervalSince(cached.resolvedAt) < 1
+    {
+      return cached.context
+    }
+
+    switch FinderContextScripting.resolve() {
+    case .success(let context):
+      scriptedContextCache = (context, Date())
+      return context
+    case .failure(let error):
+      scriptedContextCache = (nil, Date())
+      switch error {
+      case .notPermitted:
+        showError(
+          "RightOp is not allowed to ask Finder for the current folder.\n\nAllow “RightOpFinderExtension” to control “Finder” under System Settings → Privacy & Security → Automation, then try again."
+        )
+      case .failed(let message):
+        showError("The Finder selection could not be determined.\n\n\(message)")
+      }
+      return nil
+    }
+  }
+
+  private func requireScriptedSelection() -> [FinderScriptedContext.Item]? {
+    guard let context = scriptedContext() else { return nil }
+    guard !context.selectedItems.isEmpty else {
+      showError("Select one or more items in Finder, then try again.")
+      return nil
+    }
+    return context.selectedItems
+  }
+
+  private func actionContextDirectory() -> URL? {
+    if scriptedFallbackIsActive, let context = scriptedContext() {
+      return context.contextDirectory
+    }
+    return contextDirectory(selection: selectedURLs(), target: controller.targetedURL())
   }
 
   private func contextDirectory(selection: [URL], target: URL?) -> URL? {
