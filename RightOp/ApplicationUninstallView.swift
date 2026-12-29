@@ -5,8 +5,10 @@ struct ApplicationUninstallView: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var model: ApplicationUninstaller
 
-  init(request: ApplicationUninstallRequest) {
-    _model = StateObject(wrappedValue: ApplicationUninstaller(request: request))
+  init(request: ApplicationUninstallRequest, authorizedFolders: [URL]) {
+    _model = StateObject(
+      wrappedValue: ApplicationUninstaller(request: request, authorizedFolders: authorizedFolders)
+    )
   }
 
   var body: some View {

@@ -27,6 +27,7 @@ private enum AppSection: String, CaseIterable, Identifiable {
 }
 
 struct ContentView: View {
+  @EnvironmentObject private var settings: SettingsStore
   @State private var selection: AppSection? = .overview
   @State private var uninstallRequest: ApplicationUninstallRequest?
   @State private var uninstallRequestError: String?
@@ -66,7 +67,7 @@ struct ContentView: View {
     .tint(.indigo)
     .onOpenURL(perform: openUninstallRequest)
     .sheet(item: $uninstallRequest) { request in
-      ApplicationUninstallView(request: request)
+      ApplicationUninstallView(request: request, authorizedFolders: settings.authorizedFolderURLs)
     }
     .alert(
       "Unable to open uninstall review",
@@ -82,8 +83,9 @@ struct ContentView: View {
   }
 
   private func openUninstallRequest(_ url: URL) {
+    guard uninstallRequest == nil else { return }
     do {
-      uninstallRequest = try ApplicationUninstallRequestStore.consume(url)
+      uninstallRequest = try ApplicationUninstallRequest(applicationURL: url)
     } catch {
       uninstallRequestError = error.localizedDescription
     }

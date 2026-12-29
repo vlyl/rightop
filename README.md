@@ -60,7 +60,20 @@ Privacy & Security**, scroll to **Security**, and choose **Open Anyway** only
 if you obtained the DMG from a source you trust.
 
 Keep RightOp in `/Applications` after enabling the extension so Finder always
-uses the same extension path.
+uses the same extension path. After replacing an older build, quit and reopen
+RightOp from Applications once so macOS registers its updated file types.
+
+### Uninstall an app
+
+1. In Finder, right-click one `.app` and choose **Uninstall App…**.
+2. Check the paths in the review. User Library matches require access to your
+   Home or Library folder. You can still uninstall just the app without it.
+3. Click **Move to Trash** and confirm. If macOS denies the move, select the
+   **same app** in **Allow Move to Trash**. This gives access to that item for
+   the operation. RightOp does not save the grant or request its parent folder.
+
+Canceling leaves the app in place. If moving the app fails, RightOp leaves
+its related files alone. Items moved to the Trash can be restored from Finder.
 
 ## Build locally without an Apple account
 
@@ -159,13 +172,15 @@ mounted volumes. The extension remains sandboxed: operations that read or modify
 contents only work inside folders the user has explicitly authorized. macOS
 privacy controls and volume permissions still apply.
 
-RightOp does not activate folder bookmarks or inspect file metadata while Finder
-or another application's open/save panel is merely building its context menu.
-Authorized folder access begins only after the user chooses an action that needs
-to read or modify files.
+RightOp does not activate folder bookmarks or inspect file metadata to build a
+menu. In another application's Open or Save panel, the extension only offers
+**Copy Path** when a selection or folder is available. It skips shared
+preferences, Finder scripting and the uninstaller.
 
 When exactly one `.app` bundle is selected in Finder, RightOp adds
-**Uninstall App…**. The review window scans bounded user and system Library
+**Uninstall App…**. Finder Sync passes the selected file directly to RightOp
+for review, without a pending request in shared preferences or a cross-process
+bookmark. The review window scans bounded user and system Library
 locations for bundle-ID and name matches. Exact matches are selected by default;
 weaker name-only suggestions remain unchecked. Nothing is removed until the user
 confirms, and approved items are moved to the Trash rather than permanently

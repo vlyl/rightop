@@ -1,44 +1,15 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
-struct ApplicationTrashService: Sendable {
-  private enum RecycleOutcome: Sendable {
-    case removed
-    case failed(String)
-  }
-
-  func moveToTrash(_ items: [ApplicationCleanupItem]) async -> ApplicationDeletionReport {
-    let urls = ApplicationUninstallScanner.collapsedURLs(
-      items.filter(\.isSelected).map(\.url)
-    )
-    var removed: [URL] = []
-    var failures: [ApplicationDeletionFailure] = []
-
-    for url in urls where FileManager.default.fileExists(atPath: url.path) {
-      switch await recycleLikeFinder(url) {
-      case .removed:
-        removed.append(url)
-      case .failed(let message):
-        failures.append(ApplicationDeletionFailure(url: url, message: message))
-      }
-    }
-    return ApplicationDeletionReport(removed: removed, failures: failures)
-  }
-
-  @MainActor
-  private func recycleLikeFinder(_ url: URL) async -> RecycleOutcome {
-    await withCheckedContinuation { continuation in
-      NSWorkspace.shared.recycle([url]) { movedURLs, error in
-        if !movedURLs.isEmpty || !FileManager.default.fileExists(atPath: url.path) {
-          continuation.resume(returning: .removed)
-        } else {
-          continuation.resume(
-            returning: .failed(
-              error?.localizedDescription
-                ?? "macOS did not grant permission to move this item to the Trash."
-            )
-          )
-        }
+@MainActor
+private func moveToTrash(_ url: URL) async throws {
+  try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+    NSWorkspace.shared.recycle([url]) { movedURLs, error in
+      if !movedURLs.isEmpty {
+        continuation.resume()
+      } else {
+        continuation.resume(throwing: error ?? CocoaError(.fileWriteNoPermission))
       }
     }
   }
@@ -64,12 +35,13 @@ final class ApplicationUninstaller: ObservableObject {
 
   private let request: ApplicationUninstallRequest
   private let scanner = ApplicationUninstallScanner()
-  private let trashService = ApplicationTrashService()
+  private let authorizedFolders: [URL]
   private var securityScopedURLs: [URL] = []
   private var didStart = false
 
-  init(request: ApplicationUninstallRequest) {
+  init(request: ApplicationUninstallRequest, authorizedFolders: [URL]) {
     self.request = request
+    self.authorizedFolders = authorizedFolders
   }
 
   deinit {
@@ -97,19 +69,14 @@ final class ApplicationUninstaller: ObservableObject {
   func start() {
     guard !didStart else { return }
     didStart = true
-    beginSecurityScopedAccess()
+    let userLibrary = beginSecurityScopedAccess()
 
     Task {
       do {
-        let scan = try await scanner.scan(applicationAt: request.applicationURL)
-        let warnings = scan.warnings + folderAccessWarnings()
-        let resolved = ApplicationScanResult(
-          application: scan.application,
-          items: scan.items,
-          warnings: warnings
-        )
-        result = resolved
-        items = resolved.items
+        let scan = try await scanner.scan(
+          applicationAt: request.applicationURL, userLibrary: userLibrary)
+        result = scan
+        items = scan.items
         refreshRunningState()
         phase = .ready
       } catch {
@@ -147,20 +114,66 @@ final class ApplicationUninstaller: ObservableObject {
   }
 
   func deleteSelectedItems() {
-    let deletionPlan = selectedItems
-    guard !deletionPlan.isEmpty else { return }
-
     showingConfirmation = false
+    refreshRunningState()
+    let deletionPlan = selectedItems
+    guard phase == .ready, !isTargetRunning,
+      let app = deletionPlan.first(where: \.isApplication)
+    else {
+      return
+    }
     phase = .deleting
     errorMessage = nil
     Task {
-      report = await trashService.moveToTrash(deletionPlan)
-      phase = .finished
+      var cancelled = false
+      let outcome = await ApplicationDeletionReport.execute(deletionPlan) { url in
+        do {
+          try await moveToTrash(url)
+        } catch let error as CocoaError where error.code == .fileWriteNoPermission {
+          guard app.url == url else { throw error }
+          guard try await self.requestAppAccessAndRetry(app) else {
+            cancelled = true
+            throw CocoaError(.userCancelled)
+          }
+        }
+      }
+      report = cancelled ? nil : outcome
+      phase = cancelled ? .ready : .finished
     }
   }
 
+  // A file-open event can grant read-only access. Ask for just the reviewed
+  // bundle, only after confirmation and an actual sandbox denial. Never save
+  // this grant or allow the panel to substitute another target.
+  private func requestAppAccessAndRetry(_ item: ApplicationCleanupItem) async throws -> Bool {
+    let panel = NSOpenPanel()
+    panel.title = "Allow Move to Trash"
+    panel.message =
+      "Select “\(item.url.lastPathComponent)” to allow RightOp to move it to the Trash."
+    panel.prompt = "Allow Move to Trash"
+    panel.directoryURL = item.url.deletingLastPathComponent()
+    panel.allowedContentTypes = [.applicationBundle]
+    panel.allowsMultipleSelection = false
+    panel.resolvesAliases = false
+    guard await panel.begin() == .OK, let url = panel.url else { return false }
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    refreshRunningState()
+    guard !isTargetRunning else { return false }
+    guard item.stillMatches(url) else { throw ApplicationScanError.itemChanged }
+    try await moveToTrash(url)
+    return true
+  }
+
   func retryFailures() {
-    guard let failures = report?.failures, !failures.isEmpty else { return }
+    guard phase == .finished, let failures = report?.failures, !failures.isEmpty else { return }
+    refreshRunningState()
+    if report?.removed.isEmpty == true {
+      // The app itself failed. Review the whole selection again before retrying.
+      phase = .ready
+      return
+    }
+    guard !isTargetRunning else { return }
     let paths = Set(failures.map { $0.url.standardizedFileURL.path })
     let retryItems = items.compactMap { item -> ApplicationCleanupItem? in
       guard paths.contains(item.url.standardizedFileURL.path) else { return nil }
@@ -173,7 +186,7 @@ final class ApplicationUninstaller: ObservableObject {
     let priorRemoved = report?.removed ?? []
     phase = .deleting
     Task {
-      let retryReport = await trashService.moveToTrash(retryItems)
+      let retryReport = await ApplicationDeletionReport.execute(retryItems, recycle: moveToTrash)
       let removedByPath = Dictionary(
         (priorRemoved + retryReport.removed).map { ($0.standardizedFileURL.path, $0) },
         uniquingKeysWith: { first, _ in first }
@@ -214,27 +227,26 @@ final class ApplicationUninstaller: ObservableObject {
     ).isEmpty
   }
 
-  private func beginSecurityScopedAccess() {
-    let candidates = [request.applicationURL] + SecurityScopedBookmarks.load().map(\.url)
-    var seen = Set<String>()
-    for url in candidates {
-      let standardizedURL = url.standardizedFileURL
-      guard seen.insert(standardizedURL.path).inserted else { continue }
-      if standardizedURL.startAccessingSecurityScopedResource() {
-        securityScopedURLs.append(standardizedURL)
+  private func beginSecurityScopedAccess() -> URL? {
+    let app = request.applicationURL
+    if app.startAccessingSecurityScopedResource() {
+      securityScopedURLs.append(app)
+    }
+
+    // In the sandbox, homeDirectoryForCurrentUser points inside RightOp's
+    // own container. Only scan the user's Library under an existing grant.
+    guard let home = FileManager.default.homeDirectory(forUser: NSUserName()) else { return nil }
+    let library = home.appendingPathComponent("Library", isDirectory: true)
+    var authorizedLibrary: URL?
+    for folder in authorizedFolders {
+      let path = folder.standardizedFileURL.path
+      let coversLibrary = path == library.path || path == home.path
+      guard coversLibrary || app.path.hasPrefix(path + "/") else { continue }
+      if folder.startAccessingSecurityScopedResource() {
+        securityScopedURLs.append(folder)
+        if coversLibrary { authorizedLibrary = library }
       }
     }
-  }
-
-  private func folderAccessWarnings() -> [String] {
-    let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-    let hasHomeAccess = SecurityScopedBookmarks.load().contains { bookmark in
-      let path = bookmark.url.standardizedFileURL.path
-      return homePath == path || homePath.hasPrefix(path + "/")
-    }
-    if hasHomeAccess { return [] }
-    return [
-      "Grant access to your Home folder in RightOp Preferences to discover related user files."
-    ]
+    return authorizedLibrary
   }
 }
