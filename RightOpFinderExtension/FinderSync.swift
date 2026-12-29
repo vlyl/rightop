@@ -39,11 +39,33 @@ final class FinderSync: FIFinderSync {
       ?? NSImage(size: NSSize(width: 18, height: 18))
   }
 
+  private var isFinderContext: Bool {
+    // Prefer the actual caller when Finder Sync dispatches on the XPC
+    // connection. A background Finder window can also show a context menu.
+    let caller = NSXPCConnection.current().map(\.processIdentifier)
+    let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder")
+    return ApplicationUninstallMenuPolicy.isFinder(
+      callerIsFinder: caller.map { pid in finder.contains { $0.processIdentifier == pid } },
+      frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    )
+  }
+
   override func menu(for menuKind: FIMenuKind) -> NSMenu? {
-    let preferences = PreferencesSnapshot()
     let selectedURLs = controller.selectedItemURLs() ?? []
     let targetURL = controller.targetedURL()
     let hasFinderSyncContext = !selectedURLs.isEmpty || targetURL != nil
+    let inFinder = isFinderContext
+    let menu = NSMenu(title: AppConstants.appName)
+
+    // Open/save panels also host Finder Sync. Don't touch app-group defaults,
+    // folder bookmarks, file metadata or Finder scripting in those processes.
+    guard inFinder else {
+      usesScriptedFinderContext = false
+      guard hasFinderSyncContext else { return nil }
+      menu.addItem(copyPathItem())
+      return menu
+    }
+    let preferences = PreferencesSnapshot()
 
     // Finder Sync never reports a target or selection inside File Provider
     // volumes (~/Library/CloudStorage) or virtual locations like Recents,
@@ -56,8 +78,6 @@ final class FinderSync: FIFinderSync {
     let hasSelection = !selectedURLs.isEmpty || usesScriptedFinderContext
     let hasTarget = targetURL != nil || usesScriptedFinderContext
     let hasContext = hasFinderSyncContext || usesScriptedFinderContext
-
-    let menu = NSMenu(title: AppConstants.appName)
 
     addClipboardActions(
       to: menu,
@@ -85,11 +105,7 @@ final class FinderSync: FIFinderSync {
     )
 
     if preferences.isEnabled(.uninstallApplication),
-      ApplicationUninstallMenuPolicy.shouldOffer(
-        for: selectedURLs,
-        frontmostApplicationBundleIdentifier: NSWorkspace.shared.frontmostApplication?
-          .bundleIdentifier
-      )
+      ApplicationUninstallMenuPolicy.shouldOffer(for: selectedURLs, inFinder: inFinder)
     {
       menu.addItem(
         menuItem(
@@ -121,6 +137,10 @@ final class FinderSync: FIFinderSync {
     return menu
   }
 
+  private func copyPathItem() -> NSMenuItem {
+    menuItem("Copy Path", action: #selector(copyPaths(_:)), symbol: "doc.on.doc")
+  }
+
   private func addClipboardActions(
     to menu: NSMenu,
     preferences: PreferencesSnapshot,
@@ -129,9 +149,7 @@ final class FinderSync: FIFinderSync {
   ) {
     guard hasSelection || hasTarget else { return }
 
-    menu.addItem(
-      menuItem("Copy Path", action: #selector(copyPaths(_:)), symbol: "doc.on.doc")
-    )
+    menu.addItem(copyPathItem())
 
     if preferences.isEnabled(.copyDirectoryPath) {
       menu.addItem(
@@ -348,41 +366,25 @@ final class FinderSync: FIFinderSync {
   }
 
   @objc private func uninstallApplication(_ sender: Any?) {
-    activateAuthorizedFolderAccess()
-    let urls = selectedURLs()
-    guard
-      ApplicationUninstallMenuPolicy.shouldOffer(
-        for: urls,
-        frontmostApplicationBundleIdentifier: NSWorkspace.shared.frontmostApplication?
-          .bundleIdentifier
-      ),
-      ApplicationUninstallRequestStore.isApplicationBundle(urls[0])
+    let urls = controller.selectedItemURLs() ?? []
+    guard ApplicationUninstallMenuPolicy.shouldOffer(for: urls, inFinder: isFinderContext)
     else { return }
+    guard let appURL = containingApplicationURL() else {
+      showError("The RightOp application could not be found.")
+      return
+    }
 
-    do {
-      let requestURL = try ApplicationUninstallRequestStore.create(for: urls[0])
-      guard let appURL = containingApplicationURL() else {
-        ApplicationUninstallRequestStore.discard(requestURL)
-        showError("The RightOp application could not be found.")
-        return
+    // Send the selection as a document to this extension's host. No shared
+    // preferences, persistent bookmark or custom URL scheme is involved.
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = true
+    configuration.promptsUserIfNeeded = false
+    NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: configuration) {
+      [weak self] _, error in
+      if let error {
+        self?.showError(
+          "The uninstall review could not be opened.\n\n\(error.localizedDescription)")
       }
-
-      let configuration = NSWorkspace.OpenConfiguration()
-      configuration.activates = true
-      NSWorkspace.shared.open(
-        [requestURL],
-        withApplicationAt: appURL,
-        configuration: configuration
-      ) { [weak self] _, error in
-        if let error {
-          ApplicationUninstallRequestStore.discard(requestURL)
-          self?.showError(
-            "The uninstall review could not be opened.\n\n\(error.localizedDescription)"
-          )
-        }
-      }
-    } catch {
-      showError("The uninstall review could not be prepared.\n\n\(error.localizedDescription)")
     }
   }
 

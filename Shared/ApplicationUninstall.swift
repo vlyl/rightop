@@ -48,9 +48,25 @@ enum ApplicationMatchConfidence: String, Sendable {
   }
 }
 
+struct ReviewedFile: Sendable, Equatable {
+  private let volume: UInt64
+  private let inode: UInt64
+
+  init?(_ url: URL) {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+      attributes[.type] as? FileAttributeType != .typeSymbolicLink,
+      let volume = attributes[.systemNumber] as? NSNumber,
+      let inode = attributes[.systemFileNumber] as? NSNumber
+    else { return nil }
+    self.volume = volume.uint64Value
+    self.inode = inode.uint64Value
+  }
+}
+
 struct ApplicationCleanupItem: Identifiable, Sendable, Equatable {
   let id: UUID
   let url: URL
+  let reviewedFile: ReviewedFile
   let category: ApplicationCleanupCategory
   let reason: String
   let confidence: ApplicationMatchConfidence
@@ -62,6 +78,7 @@ struct ApplicationCleanupItem: Identifiable, Sendable, Equatable {
   init(
     id: UUID = UUID(),
     url: URL,
+    reviewedFile: ReviewedFile,
     category: ApplicationCleanupCategory,
     reason: String,
     confidence: ApplicationMatchConfidence,
@@ -72,6 +89,7 @@ struct ApplicationCleanupItem: Identifiable, Sendable, Equatable {
   ) {
     self.id = id
     self.url = url
+    self.reviewedFile = reviewedFile
     self.category = category
     self.reason = reason
     self.confidence = confidence
@@ -79,6 +97,11 @@ struct ApplicationCleanupItem: Identifiable, Sendable, Equatable {
     self.isApplication = isApplication
     self.requiresElevatedAccess = requiresElevatedAccess
     self.isSelected = isSelected
+  }
+
+  func stillMatches(_ candidate: URL) -> Bool {
+    candidate.isFileURL && candidate.standardizedFileURL.path == url.standardizedFileURL.path
+      && ReviewedFile(candidate) == reviewedFile
   }
 }
 
@@ -97,12 +120,41 @@ struct ApplicationDeletionFailure: Identifiable, Sendable {
 struct ApplicationDeletionReport: Sendable {
   let removed: [URL]
   let failures: [ApplicationDeletionFailure]
+
+  @MainActor
+  static func execute(
+    _ items: [ApplicationCleanupItem],
+    recycle: (URL) async throws -> Void
+  ) async -> Self {
+    let selected = items.filter(\.isSelected)
+    let related = selected.filter { !$0.isApplication }
+    let paths = Set(ApplicationUninstallScanner.collapsedURLs(related.map(\.url)).map(\.path))
+    let plan = selected.filter(\.isApplication) + related.filter { paths.contains($0.url.path) }
+    var removed: [URL] = []
+    var failures: [ApplicationDeletionFailure] = []
+    for item in plan {
+      do {
+        guard item.stillMatches(item.url) else {
+          throw ApplicationScanError.itemChanged
+        }
+        try await recycle(item.url)
+        removed.append(item.url)
+      } catch {
+        failures.append(
+          ApplicationDeletionFailure(url: item.url, message: error.localizedDescription))
+        // Keep all related data intact if the application couldn't be trashed.
+        if item.isApplication { break }
+      }
+    }
+    return Self(removed: removed, failures: failures)
+  }
 }
 
 enum ApplicationScanError: LocalizedError {
   case notAnApplication
   case missingMetadata
   case cannotReadApplication
+  case itemChanged
 
   var errorDescription: String? {
     switch self {
@@ -112,6 +164,8 @@ enum ApplicationScanError: LocalizedError {
       "This app has no valid bundle identifier, so RightOp cannot match related files safely."
     case .cannotReadApplication:
       "RightOp could not read this application. Check its permissions and try again."
+    case .itemChanged:
+      "This item changed or is no longer accessible. Start a new review in Finder."
     }
   }
 }
@@ -134,9 +188,13 @@ struct ApplicationUninstallScanner: Sendable {
 
   private var fileManager: FileManager { FileManager.default }
 
-  func scan(applicationAt inputURL: URL) async throws -> ApplicationScanResult {
+  func scan(
+    applicationAt inputURL: URL, userLibrary: URL?,
+    systemLibrary: URL = URL(fileURLWithPath: "/Library", isDirectory: true)
+  ) async throws -> ApplicationScanResult {
     try await Task.detached(priority: .userInitiated) {
-      try scanSynchronously(applicationAt: inputURL)
+      try scanSynchronously(
+        applicationAt: inputURL, userLibrary: userLibrary, systemLibrary: systemLibrary)
     }.value
   }
 
@@ -145,16 +203,16 @@ struct ApplicationUninstallScanner: Sendable {
     bundleIdentifier: String,
     identifiers: [String]
   ) -> (confidence: ApplicationMatchConfidence, reason: String)? {
-    let stem =
-      fileName
-      .replacingOccurrences(of: ".plist", with: "")
-      .replacingOccurrences(of: ".savedState", with: "")
-      .replacingOccurrences(of: ".binarycookies", with: "")
+    let suffix = [".plist", ".savedState", ".binarycookies"].first { fileName.hasSuffix($0) }
+    let stem = String(fileName.dropLast(suffix?.count ?? 0))
     let normalizedStem = normalized(stem)
     let normalizedBundleID = normalized(bundleIdentifier)
 
+    if stem == bundleIdentifier {
+      return (.exact, "Name matches the app's bundle identifier")
+    }
     if hasIdentifierBoundary(normalizedStem, identifier: normalizedBundleID) {
-      return (.exact, "Name contains the app's bundle identifier")
+      return (.likely, "Name contains the app's bundle identifier")
     }
 
     for identifier in identifiers where normalized(identifier) != normalizedBundleID {
@@ -186,18 +244,23 @@ struct ApplicationUninstallScanner: Sendable {
     return kept.map { URL(fileURLWithPath: $0) }
   }
 
-  private func scanSynchronously(applicationAt inputURL: URL) throws -> ApplicationScanResult {
+  private func scanSynchronously(applicationAt inputURL: URL, userLibrary: URL?, systemLibrary: URL)
+    throws -> ApplicationScanResult
+  {
     let appURL = inputURL.standardizedFileURL
     guard appURL.pathExtension.lowercased() == "app" else {
       throw ApplicationScanError.notAnApplication
     }
 
-    let values = try? appURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-    guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+    let values = try? appURL.resourceValues(forKeys: [.isDirectoryKey])
+    guard values?.isDirectory == true, let reviewedFile = ReviewedFile(appURL) else {
       throw ApplicationScanError.cannotReadApplication
     }
 
-    guard let bundle = Bundle(url: appURL) else {
+    guard let bundle = Bundle(url: appURL),
+      bundle.object(forInfoDictionaryKey: "CFBundlePackageType") as? String == "APPL",
+      bundle.bundleIdentifier != AppConstants.appBundleIdentifier
+    else {
       throw ApplicationScanError.cannotReadApplication
     }
 
@@ -224,15 +287,18 @@ struct ApplicationUninstallScanner: Sendable {
       executableName: bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String
     )
 
-    let home = fileManager.homeDirectoryForCurrentUser
-    let userLibrary = home.appendingPathComponent("Library", isDirectory: true)
-    let systemLibrary = URL(fileURLWithPath: "/Library", isDirectory: true)
     let identifiers = safeIdentifiers(for: identity)
     var found: [String: ApplicationCleanupItem] = [:]
     var warnings: [String] = []
+    if userLibrary == nil {
+      warnings.append(
+        "Authorize your Home or Library folder in RightOp Preferences to include related user files."
+      )
+    }
 
     found[canonicalKey(appURL)] = ApplicationCleanupItem(
-      url: appURL,
+      url: inputURL,
+      reviewedFile: reviewedFile,
       category: .application,
       reason: "The selected application bundle",
       confidence: .exact,
@@ -326,44 +392,50 @@ struct ApplicationUninstallScanner: Sendable {
     ) != nil
   }
 
-  private func searchRoots(userLibrary: URL, systemLibrary: URL) -> [SearchRoot] {
-    [
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Application Support"),
-        category: .applicationSupport, maxDepth: 2, systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Caches"), category: .caches, maxDepth: 1,
-        systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Preferences"), category: .preferences, maxDepth: 1,
-        systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Containers"), category: .containers, maxDepth: 1,
-        systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Group Containers"), category: .containers,
-        maxDepth: 1, systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Application Scripts"), category: .containers,
-        maxDepth: 1, systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Saved Application State"), category: .savedState,
-        maxDepth: 1, systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("WebKit"), category: .webData, maxDepth: 1,
-        systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("HTTPStorages"), category: .webData, maxDepth: 1,
-        systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Cookies"), category: .webData, maxDepth: 1,
-        systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("Logs"), category: .logs, maxDepth: 2,
-        systemWide: false),
-      SearchRoot(
-        url: userLibrary.appendingPathComponent("LaunchAgents"), category: .helpers, maxDepth: 1,
-        systemWide: false),
+  private func searchRoots(userLibrary: URL?, systemLibrary: URL) -> [SearchRoot] {
+    var roots: [SearchRoot] = []
+    if let userLibrary {
+      roots += [
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Application Support"),
+          category: .applicationSupport, maxDepth: 2, systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Caches"), category: .caches, maxDepth: 1,
+          systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Preferences"), category: .preferences,
+          maxDepth: 1,
+          systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Containers"), category: .containers, maxDepth: 1,
+          systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Group Containers"), category: .containers,
+          maxDepth: 1, systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Application Scripts"), category: .containers,
+          maxDepth: 1, systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Saved Application State"), category: .savedState,
+          maxDepth: 1, systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("WebKit"), category: .webData, maxDepth: 1,
+          systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("HTTPStorages"), category: .webData, maxDepth: 1,
+          systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Cookies"), category: .webData, maxDepth: 1,
+          systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("Logs"), category: .logs, maxDepth: 2,
+          systemWide: false),
+        SearchRoot(
+          url: userLibrary.appendingPathComponent("LaunchAgents"), category: .helpers, maxDepth: 1,
+          systemWide: false),
+      ]
+    }
+    return roots + [
       SearchRoot(
         url: systemLibrary.appendingPathComponent("Application Support"),
         category: .applicationSupport, maxDepth: 2, systemWide: true),
@@ -384,7 +456,7 @@ struct ApplicationUninstallScanner: Sendable {
 
   private func exactCandidateURLs(
     for identity: ApplicationIdentity,
-    userLibrary: URL,
+    userLibrary: URL?,
     systemLibrary: URL
   ) -> [ExactCandidate] {
     let bundleID = identity.bundleIdentifier
@@ -416,16 +488,18 @@ struct ApplicationUninstallScanner: Sendable {
         ))
     }
 
-    for name in names {
-      append(
-        userLibrary.appendingPathComponent("Application Support"), name, .applicationSupport,
-        "Folder exactly matches the app name", .likely)
-      append(
-        userLibrary.appendingPathComponent("Caches"), name, .caches,
-        "Cache folder exactly matches the app name", .likely)
-      append(
-        userLibrary.appendingPathComponent("Logs"), name, .logs,
-        "Log folder exactly matches the app name", .likely)
+    for name in names where !name.contains("/") && name != ".." && name != "." && !name.isEmpty {
+      if let userLibrary {
+        append(
+          userLibrary.appendingPathComponent("Application Support"), name, .applicationSupport,
+          "Folder exactly matches the app name", .likely)
+        append(
+          userLibrary.appendingPathComponent("Caches"), name, .caches,
+          "Cache folder exactly matches the app name", .likely)
+        append(
+          userLibrary.appendingPathComponent("Logs"), name, .logs,
+          "Log folder exactly matches the app name", .likely)
+      }
       append(
         systemLibrary.appendingPathComponent("Application Support"), name, .applicationSupport,
         "System support folder exactly matches the app name", .likely, true)
@@ -461,8 +535,10 @@ struct ApplicationUninstallScanner: Sendable {
       ("Logs/\(bundleID)", .logs, "Logs match the bundle identifier"),
       ("LaunchAgents/\(bundleID).plist", .helpers, "Launch agent matches the bundle identifier"),
     ]
-    for (path, category, reason) in userExact {
-      append(userLibrary, path, category, reason)
+    if let userLibrary {
+      for (path, category, reason) in userExact {
+        append(userLibrary, path, category, reason)
+      }
     }
 
     let systemExact: [(String, ApplicationCleanupCategory, String)] = [
@@ -505,11 +581,13 @@ struct ApplicationUninstallScanner: Sendable {
     else { return }
 
     while let item = enumerator.nextObject() as? URL {
-      let relativeDepth = item.pathComponents.count - root.url.pathComponents.count
-      if relativeDepth > root.maxDepth {
+      // Foundation can expand /var to /private/var as it enumerates.
+      // Count from the enumeration root, independent of path spelling.
+      if enumerator.level > root.maxDepth {
         enumerator.skipDescendants()
         continue
       }
+      if enumerator.level == root.maxDepth { enumerator.skipDescendants() }
 
       let values = try? item.resourceValues(forKeys: keys)
       if values?.isSymbolicLink == true {
@@ -548,13 +626,13 @@ struct ApplicationUninstallScanner: Sendable {
     into found: inout [String: ApplicationCleanupItem]
   ) {
     let canonicalURL = url.standardizedFileURL
-    let values = try? canonicalURL.resourceValues(forKeys: [.isSymbolicLinkKey])
-    guard values?.isSymbolicLink != true else { return }
+    guard let reviewedFile = ReviewedFile(canonicalURL) else { return }
 
     let key = canonicalKey(canonicalURL)
     guard found[key] == nil else { return }
     found[key] = ApplicationCleanupItem(
       url: canonicalURL,
+      reviewedFile: reviewedFile,
       category: category,
       reason: reason,
       confidence: confidence,
